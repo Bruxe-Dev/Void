@@ -11,7 +11,7 @@ Automated H1 Forex prediction and trading system interfacing with MetaTrader 5 (
    - Antisymmetric (`ret_1`, `ret_4`, `ret_24`, `di_spread`, `range_pos_24`) and symmetric (`adx_n`, `hurst`, `log_atr_pct`, `atr_ratio`, `hour_sin`, `hour_cos`) decomposition enabling exact chart-inversion mirror augmentation.
    - Wilder's Average Directional Index (ADX) with Schmitt-trigger hysteresis and Rolling Hurst Exponent regime diagnostics (`src/void_fx/features/regime.py`).
 
-2. **Bidirectional Cascade Alpha Engine (`models/cascade/` — Current H1 Baseline):**
+2. **Bidirectional Cascade Alpha Engine (`models/cascade/` — v3, experimental):**
    - **Stage 1 (Direction Discovery):** XGBoost (`xgb_dir.pkl`) + 2-layer PyTorch LSTM (`lstm_dir.pth`) trained on symmetric $\pm 1.0 \times \text{ATR}(14)$ barriers over 24 H1 bars with mirror augmentation and Lopez de Prado average uniqueness sample weights.
    - **Stage 2 (Meta-Manager Risk Gate):** Logistic Regression (`meta_gate.pkl`) evaluating whether a 2:1 reward:risk bracket ($\text{TP}=+2.0\text{ATR}, \text{SL}=-1.0\text{ATR}$) in the proposed direction reaches expansion TP before SL/expiry.
 
@@ -25,7 +25,7 @@ Automated H1 Forex prediction and trading system interfacing with MetaTrader 5 (
 
 ---
 
-## 0. Ubuntu / Colab Quick Start (v3)
+## 0. Ubuntu / Colab Quick Start
 
 ```bash
 # Local (Ubuntu): training, backtests, tests. MetaTrader5 is skipped automatically on Linux.
@@ -33,7 +33,8 @@ python3 -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt && pip install -e . --no-deps
 pytest tests -q
 
-# Train on a Colab GPU (needs the `colab` CLI authenticated); models -> models/cascade_candidate/
+# Train a cascade candidate on a Colab GPU (needs the `colab` CLI authenticated);
+# this does not change the legacy v1 model used for the stable rollback.
 ./scripts/colab_train.sh T4
 
 # Inspect the honest held-out report
@@ -44,10 +45,16 @@ python scripts/evaluate_h1_baseline.py --model-dir models/cascade_candidate
 cp models/cascade_candidate/* models/cascade/
 ```
 
-Live trading needs the Windows-only `MetaTrader5` package, so run the live bot on a Windows
-machine/VPS with the MT5 terminal. The live bot refuses to trade models whose
-`cascade_config.json` has `"approved": false` (override for demo tests: `VOID_ALLOW_UNAPPROVED=1`).
-Optional env vars: `MT5_ACCOUNT`, `MT5_PATH`.
+For the stable legacy v1 model stack, run `scripts/live_forex_expert.py` (long-only).
+The v3 cascade remains available separately as `scripts/live_cascade_expert.py`; use it
+only when you intend to run that newer strategy. Live trading needs the Windows-only
+`MetaTrader5` package and an MT5 terminal. The cascade runner refuses models whose
+`cascade_config.json` has `"approved": false` (override for demo tests:
+`VOID_ALLOW_UNAPPROVED=1`). Optional env vars: `MT5_ACCOUNT`, `MT5_PATH`.
+
+Model weight files (`.pth` and `.pkl`) are excluded from Git. Keep a backup of the
+legacy files in `models/legacy/` and copy them to any machine where you run the legacy
+entrypoint; they cannot be recovered by checking out a Git commit.
 
 ---
 
@@ -75,19 +82,19 @@ C:\Users\HP\anaconda3\envs\void\python.exe -m pytest tests -v -p no:cacheprovide
 C:\Users\HP\anaconda3\envs\void\python.exe scripts/evaluate_h1_baseline.py
 ```
 
-### 3. Dry-Run One Live Cycle (Validates MT5 Connection, Inference & Risk Gate Without Sending Orders)
-```powershell
-C:\Users\HP\anaconda3\envs\void\python.exe -u scripts/live_cascade_expert.py --dry-run --once
-```
-
-### 4. Run Live Demo Trading Bot (Bidirectional Cascade H1 Baseline)
-```powershell
-C:\Users\HP\anaconda3\envs\void\python.exe -u scripts/live_cascade_expert.py | Tee-Object -FilePath "trading_logs.txt" -Append
-```
-
-### 5. Run Legacy v1 Demo Bot (Long-Only Fallback, Protected by OrderGate)
+### 3. Dry-Run One Legacy v1 Cycle (Stable long-only model; does not send orders)
 ```powershell
 C:\Users\HP\anaconda3\envs\void\python.exe -u scripts/live_forex_expert.py --dry-run --once
+```
+
+### 4. Run the Legacy v1 Bot (Stable long-only model)
+```powershell
+C:\Users\HP\anaconda3\envs\void\python.exe -u scripts/live_forex_expert.py | Tee-Object -FilePath "trading_logs.txt" -Append
+```
+
+### 5. Run the Optional v3 Cascade Bot (Bidirectional; separate strategy)
+```powershell
+C:\Users\HP\anaconda3\envs\void\python.exe -u scripts/live_cascade_expert.py --dry-run --once
 ```
 
 ### 6. Train a Separate Candidate Model (Preserves `models/cascade/` Baseline Checkpoint)

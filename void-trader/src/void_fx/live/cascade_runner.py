@@ -76,7 +76,15 @@ def predict_cascade(df_closed):
     """
     Pure inference on CLOSED bars via the shared CascadeModel (same math as training
     and evaluation). Returns dict(atr, xgb, lstm, p_long, p_short, direction,
-    p_expansion, bar_time). Raises ValueError on insufficient or non-finite inputs.
+    p_expansion, bar_time, blend_w_xgb). Raises ValueError on insufficient,
+    non-consecutive, or non-finite inputs or outputs.
+
+    Fix 2: validates that the trailing LOOKBACK_WINDOW rows originate from
+    *consecutive* bars in df_closed so that a dropna after feature-building cannot
+    silently stitch together nonconsecutive hours into a single LSTM window.
+
+    Fix 3: rejects nonfinite or out-of-range model outputs explicitly before they
+    are compared to the threshold (NaN >= threshold would not trigger rejection).
     """
     if model is None:
         load_cascade_models()
@@ -88,16 +96,58 @@ def predict_cascade(df_closed):
     if valid_feats.index[-1] != df_closed.index[-1]:
         raise ValueError(f"Latest closed bar {df_closed.index[-1]} has no valid features")
 
+    # Fix 2 — ensure the actual trailing LOOKBACK_WINDOW bars have finite features
+    # so that dropna cannot silently stitch nonconsecutive bars into an LSTM window.
+    trailing_closed_idx = df_closed.index[-LOOKBACK_WINDOW:]
+    if not valid_feats.index[-LOOKBACK_WINDOW:].equals(trailing_closed_idx):
+        dropped = trailing_closed_idx.difference(valid_feats.index)
+        raise ValueError(
+            f"Trailing {LOOKBACK_WINDOW} bars contain invalid or non-finite features; "
+            f"dropped bars in window: {list(dropped.strftime('%Y-%m-%d %H:%M'))[:3]}"
+        )
+
+    # Check for artificial nonconsecutive bar jumps (allowing standard FX weekend breaks)
+    window_idx = valid_feats.index[-LOOKBACK_WINDOW:]
+    diffs = window_idx[1:] - window_idx[:-1]
+    import pandas as pd
+    one_hour = pd.Timedelta("1h")
+    # In Forex, standard market close is Friday afternoon/evening to Sunday evening (~40h-75h)
+    is_normal_step = (diffs == one_hour) | (
+        (diffs >= pd.Timedelta("40h")) & (diffs <= pd.Timedelta("75h")) & (window_idx[:-1].dayofweek == 4)
+    )
+    if not is_normal_step.all():
+        gaps = [(str(window_idx[i]), str(window_idx[i + 1])) for i, ok in enumerate(is_normal_step) if not ok]
+        raise ValueError(
+            f"LSTM window contains nonconsecutive bars (gaps after dropna): {gaps[:3]}"
+        )
+
     current_atr = valid_feats["volatility_atr"].iloc[-1]
     X_norm = model.scaler.transform(valid_feats[cols].values[-LOOKBACK_WINDOW:])
     if not (np.isfinite(X_norm).all() and np.isfinite(current_atr) and current_atr > 0):
         raise ValueError("Non-finite features or ATR in the inference window")
 
     out = model.predict_norm(X_norm)
-    px, pl, p_long = float(out["p_long_xgb"][-1]), float(out["p_long_lstm"][-1]), float(out["p_long"][-1])
-    return dict(atr=float(current_atr), xgb=np.array([1 - px, px]), lstm=np.array([1 - pl, pl]),
-                p_long=p_long, p_short=1.0 - p_long, direction=int(out["direction"][-1]),
-                p_expansion=float(out["p_expansion"][-1]), bar_time=df_closed.index[-1])
+
+    # Fix 3 — reject nonfinite or out-of-range model outputs before threshold comparison.
+    px = float(out["p_long_xgb"][-1])
+    pl = float(out["p_long_lstm"][-1])
+    p_long = float(out["p_long"][-1])
+    p_expansion = float(out["p_expansion"][-1])
+    for name, val in [("p_long_xgb", px), ("p_long_lstm", pl), ("p_long", p_long), ("p_expansion", p_expansion)]:
+        if not (np.isfinite(val) and 0.0 <= val <= 1.0):
+            raise ValueError(f"Model output {name}={val!r} is nonfinite or out of [0, 1]")
+
+    return dict(
+        atr=float(current_atr),
+        xgb=np.array([1 - px, px]),
+        lstm=np.array([1 - pl, pl]),
+        p_long=p_long,
+        p_short=1.0 - p_long,
+        direction=int(out["direction"][-1]),
+        p_expansion=p_expansion,
+        bar_time=df_closed.index[-1],
+        blend_w_xgb=float(model.config.get("blend_w_xgb", 1.0)),
+    )
 
 
 def run_cascade_trading_cycle(gate: OrderGate):
@@ -126,13 +176,16 @@ def run_cascade_trading_cycle(gate: OrderGate):
             return
 
         dir_label = "BUY (Long)" if pred["direction"] == 1 else "SELL (Short)"
+        blend_w = pred.get("blend_w_xgb", model.config.get("blend_w_xgb", 1.0) if model else 1.0)
+        gap = pred["p_expansion"] - PROBABILITY_THRESHOLD
         print("[*] Market Telemetry:")
         print(f"    - Signal bar (closed): {pred['bar_time']}")
         print(f"    - Current ATR(14): {pred['atr']:.5f}")
         print(f"    - Direction Probabilities (XGBoost) [Short, Long]: {np.round(pred['xgb'], 4).tolist()}")
         print(f"    - Direction Probabilities (LSTM)    [Short, Long]: {np.round(pred['lstm'], 4).tolist()}")
+        print(f"    - Blend weights: XGB={blend_w:.3f}, LSTM={1.0-blend_w:.3f} (validation-selected; change requires retraining)")
         print(f"    - Blended Direction Consensus: {dir_label} (P_Long: {pred['p_long']:.4f}, P_Short: {pred['p_short']:.4f})")
-        print(f"    - Meta-Gate Expansion Probability: {pred['p_expansion']:.4f} (Threshold: {PROBABILITY_THRESHOLD:.2f})")
+        print(f"    - Meta-Gate Score (class-balanced): {pred['p_expansion']:.6f}  Threshold: {PROBABILITY_THRESHOLD:.4f}  Gap: {gap:+.6f}")
 
         # Risk Shield: Active position check (None = terminal error, NOT "no positions")
         open_positions = mt5.positions_get(symbol=SYMBOL)
@@ -150,7 +203,13 @@ def run_cascade_trading_cycle(gate: OrderGate):
             return
 
         if pred["p_expansion"] < PROBABILITY_THRESHOLD:
-            print(f"[-] Meta-Gate classified state as trap / low edge (P_Expansion {pred['p_expansion']:.4f} < {PROBABILITY_THRESHOLD:.2f}). Standing down.")
+            gap = pred["p_expansion"] - PROBABILITY_THRESHOLD
+            print(
+                f"[-] Meta-Gate THRESHOLD REJECTED (class-balanced score): "
+                f"score={pred['p_expansion']:.6f} < cutoff={PROBABILITY_THRESHOLD:.4f} "
+                f"(gap={gap:+.6f}). Standing down. "
+                f"[Note: score is class-balanced, not a calibrated real-world TP probability.]"
+            )
             return
 
         symbol_info = mt5.symbol_info(SYMBOL)
@@ -190,9 +249,22 @@ def run_cascade_trading_cycle(gate: OrderGate):
 
 
 def seconds_until_next_cycle(now: float | None = None) -> float:
+    """Return seconds to wait before the next H1 cycle.
+
+    The scheduler fires CYCLE_ALIGN_DELAY_SECONDS after the top of each hour.
+    If we are currently in the [0, CYCLE_ALIGN_DELAY_SECONDS] window we are
+    still inside the execution window for the bar that just closed, so we
+    return a small positive value that lets the caller run a cycle now rather
+    than skipping all the way to the *following* hour.
+    """
     now = time.time() if now is None else now
     if not CYCLE_ALIGN_TO_BAR_CLOSE:
         return CYCLE_INTERVAL_SECONDS
+    seconds_into_hour = now % 3600
+    if seconds_into_hour <= CYCLE_ALIGN_DELAY_SECONDS:
+        # We are inside the current hour's execution window — run immediately.
+        return max(0.5, CYCLE_ALIGN_DELAY_SECONDS - seconds_into_hour)
+    # Otherwise wait until CYCLE_ALIGN_DELAY_SECONDS past the next hour.
     next_hour = (int(now) // 3600 + 1) * 3600
     return max(1.0, next_hour + CYCLE_ALIGN_DELAY_SECONDS - now)
 
