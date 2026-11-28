@@ -55,13 +55,21 @@ def load_cascade_checkpoint(model_dir: Path = CASCADE_MODELS_DIR) -> CascadeMode
     return CascadeModel.load(model_dir)
 
 
-def prepare_symbol_splits(symbol: str):
+def prepare_symbol_splits(
+    symbol: str,
+    start_date: pd.Timestamp | None = None,
+    end_date: pd.Timestamp | None = None,
+):
     raw_path = RAW_DATA_DIR / f"{symbol}_H1_30000.csv"
     meta_path = RAW_DATA_DIR / f"{symbol}_meta.json"
     raw_df = pd.read_csv(raw_path, index_col="time", parse_dates=True)
     point = json.loads(meta_path.read_text(encoding="utf-8"))["point"]
 
     df = build_cascade_features(raw_df)
+    if start_date is not None:
+        df = df.loc[df.index >= start_date]
+    if end_date is not None:
+        df = df.loc[df.index <= end_date]
     c = df["close"].to_numpy(dtype=float)
     a = df["volatility_atr"].to_numpy(dtype=float)
 
@@ -158,7 +166,11 @@ def main():
     parser = argparse.ArgumentParser(description="Evaluate H1 baseline and account-aware backtests")
     parser.add_argument("--json-out", type=Path, default=None, help="Optional path to save JSON summary")
     parser.add_argument("--model-dir", type=Path, default=CASCADE_MODELS_DIR, help="Cascade checkpoint directory")
+    parser.add_argument("--start-date", type=str, default=None, help="Inclusive evaluation start date (YYYY-MM-DD)")
+    parser.add_argument("--end-date", type=str, default=None, help="Inclusive evaluation end date (YYYY-MM-DD)")
     args = parser.parse_args()
+    start_date = pd.Timestamp(args.start_date).tz_localize(None) if args.start_date else None
+    end_date = pd.Timestamp(args.end_date).tz_localize(None) + pd.Timedelta(days=1) - pd.Timedelta(nanoseconds=1) if args.end_date else None
 
     model = load_cascade_checkpoint(args.model_dir)
     thr = model.threshold
@@ -186,7 +198,7 @@ def main():
     print("\n[2] Bidirectional Cascade H1 Baseline — Out-of-Sample Predictive Metrics:")
     splits = {}
     for sym in SYMBOLS:
-        tr, va, te, oos, pt = prepare_symbol_splits(sym)
+        tr, va, te, oos, pt = prepare_symbol_splits(sym, start_date, end_date)
         splits[sym] = (tr, va, te, oos, pt)
         pred = compute_cascade_predictions(oos, model)
         m = pred["warmup_mask"]

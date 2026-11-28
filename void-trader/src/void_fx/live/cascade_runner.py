@@ -25,6 +25,7 @@ import os
 import time
 import traceback
 from datetime import datetime
+from pathlib import Path
 
 from void_fx.mt5_compat import mt5
 import numpy as np
@@ -62,10 +63,10 @@ REQUIRE_APPROVED_MODELS = os.environ.get("VOID_ALLOW_UNAPPROVED", "0") != "1"
 model: CascadeModel | None = None
 
 
-def load_cascade_models():
+def load_cascade_models(model_dir: Path = CASCADE_MODELS_DIR):
     global model, PROBABILITY_THRESHOLD
-    print(f"[*] Loading Bidirectional Cascade Models from {CASCADE_MODELS_DIR} ...")
-    model = CascadeModel.load(CASCADE_MODELS_DIR)
+    print(f"[*] Loading Bidirectional Cascade Models from {model_dir} ...")
+    model = CascadeModel.load(model_dir)
     if model.config.get("version", 2) >= 3:
         PROBABILITY_THRESHOLD = model.threshold
     print(f"[+] Cascade models loaded (v{model.config.get('version')}, threshold={PROBABILITY_THRESHOLD:.2f}, "
@@ -273,12 +274,14 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description="Void FX bidirectional cascade bot (demo only by default)")
     parser.add_argument("--dry-run", action="store_true", help="validate orders with the risk gate but never send them")
     parser.add_argument("--once", action="store_true", help="run a single cycle and exit")
+    parser.add_argument("--model-dir", type=Path, default=CASCADE_MODELS_DIR,
+                        help="checkpoint directory to load without modifying the production directory")
     args = parser.parse_args(argv)
 
     print("=" * 60)
     print("VOID FX: BIDIRECTIONAL CASCADE EXPERT ADVISOR - INITIALIZATION")
     print("=" * 60)
-    load_cascade_models()
+    load_cascade_models(args.model_dir)
     print(f"[*] Target Symbol: {SYMBOL} | Timeframe: H1 | Account: {ACCOUNT_NUMBER}")
     print("[*] Press Ctrl+C to safely exit (open positions keep their broker-side SL/TP).\n")
     gate = OrderGate(magic=MAGIC_NUMBER, dry_run=args.dry_run)

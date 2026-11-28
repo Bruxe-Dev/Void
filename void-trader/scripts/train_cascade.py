@@ -87,7 +87,12 @@ SEED = 42
 
 
 # ============================================================================ data
-def load_pair(symbol: str, cost_pips: float) -> pd.DataFrame:
+def load_pair(
+    symbol: str,
+    cost_pips: float,
+    start_date: pd.Timestamp | None = None,
+    end_date: pd.Timestamp | None = None,
+) -> pd.DataFrame:
     raw_path = RAW_DATA_DIR / f"{symbol}_H1_30000.csv"
     if not raw_path.exists():
         raise FileNotFoundError(f"Missing {raw_path}")
@@ -97,6 +102,10 @@ def load_pair(symbol: str, cost_pips: float) -> pd.DataFrame:
 
     raw = pd.read_csv(raw_path, index_col="time", parse_dates=True)
     df = build_cascade_features(raw)
+    if start_date is not None:
+        df = df.loc[df.index >= start_date]
+    if end_date is not None:
+        df = df.loc[df.index <= end_date]
     c = df["close"].to_numpy(float)
     a = df["volatility_atr"].to_numpy(float)
 
@@ -426,7 +435,13 @@ def main(argv=None):
     ap.add_argument("--lstm-layers", type=int, default=2)
     ap.add_argument("--max-epochs", type=int, default=20)
     ap.add_argument("--min-val-trades", type=int, default=50)
+    ap.add_argument("--start-date", type=str, default=None, help="Inclusive training start date (YYYY-MM-DD)")
+    ap.add_argument("--end-date", type=str, default=None, help="Inclusive training end date (YYYY-MM-DD)")
     args = ap.parse_args(argv)
+    start_date = pd.Timestamp(args.start_date).tz_localize(None) if args.start_date else None
+    end_date = pd.Timestamp(args.end_date).tz_localize(None) + pd.Timedelta(days=1) - pd.Timedelta(nanoseconds=1) if args.end_date else None
+    if start_date is not None and end_date is not None and start_date >= end_date:
+        ap.error("--start-date must be before --end-date")
     out_dir = CASCADE_MODELS_DIR if args.overwrite_baseline else args.output_dir
     t_start = time.time()
     print(f"[*] Device: {DEVICE}" + (f" ({torch.cuda.get_device_name(0)})" if DEVICE == "cuda" else ""))
@@ -435,7 +450,7 @@ def main(argv=None):
 
     # ---------------------------------------------------------------- data
     print(f"\n[*] Loading {SYMBOLS} and building v3 features/labels (cost={args.cost_pips} pips)...")
-    dfs = [load_pair(s, args.cost_pips) for s in SYMBOLS]
+    dfs = [load_pair(s, args.cost_pips, start_date, end_date) for s in SYMBOLS]
     splits = [split_symbol(df) for df in dfs]
     scaler = FeatureScaler(CASCADE_FEATURE_COLS).fit(
         np.vstack([df.iloc[tr][CASCADE_FEATURE_COLS].to_numpy(float) for df, (tr, _, _) in zip(dfs, splits)]))
@@ -566,6 +581,8 @@ def main(argv=None):
         blend_w_xgb=w_xgb, threshold=thr, cost_pips=args.cost_pips, approved=approved,
         trained_at=pd.Timestamp.now(tz="UTC").isoformat(), device=DEVICE,
         xgb_trees=best_trees, lstm_epochs=best_epochs, validation=val_stats, test=test_report,
+        training_start=args.start_date,
+        training_end=args.end_date,
     )
     (out_dir / CONFIG_FILE).write_text(json.dumps(config, indent=2, default=str), encoding="utf-8")
 
